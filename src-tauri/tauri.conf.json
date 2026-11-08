@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OpenQuota",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "identifier": "io.github.deviffyy.openquota",
   "build": {
     "beforeDevCommand": "corepack pnpm dev",
@@ -60,8 +60,8 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ1MDJGRUM1QUY2QzgyRDQKUldUVWdteXZ4ZjRDUlFveldMMVAzOHNqcnhJNkdzVVo5YXpnSU5ZWk4zR3VkRUFTQVY3VWV6REgK",
-      "endpoints": ["https://github.com/deviffyy/OpenQuota/releases/latest/download/latest.json"]
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2NDI4NjQ0QUNCNkJGOEUKUldTT3Y3YXNSSVpDOW0xT2RoRXkxK2dTcnlBYjRLRzFpK0xCS0RRdFh0TXVkYnE0L0x5VVhjaFIK",
+      "endpoints": ["https://github.com/laith43d/OpenQuota/releases/latest/download/latest.json"]
     }
   }
 }
