@@ -21,15 +21,66 @@ pub fn generic_password_service_exists(
     }
 }
 
+// Keychain reads and writes go through /usr/bin/security, not the Security
+// framework. OpenQuota is ad-hoc signed, so the keychain identifies it by
+// cdhash, which changes with every build, and "Always Allow" keeps only the
+// latest cdhash in the item's partition list. /usr/bin/security has a stable
+// Apple identity and created the CLI-owned items (Claude Code, go-keyring),
+// so it stays trusted across OpenQuota builds.
+#[cfg(target_os = "macos")]
+const MACOS_SECURITY_CLI: &str = "/usr/bin/security";
+#[cfg(target_os = "macos")]
+const MACOS_SECURITY_ITEM_NOT_FOUND_EXIT: i32 = 44;
+
 #[cfg(target_os = "macos")]
 pub fn read_generic_password(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
-    use security_framework::passwords::{generic_password, PasswordOptions};
+    use std::process::{Command, Stdio};
 
-    match generic_password(PasswordOptions::new_generic_password(service, account)) {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.code() == MACOS_ITEM_NOT_FOUND => Ok(None),
-        Err(_) => Err("The macOS Keychain could not be read.".into()),
+    const READ_ERROR: &str = "The macOS Keychain could not be read.";
+    // -g prints the secret to stderr in a form that tells text from binary.
+    let output = Command::new(MACOS_SECURITY_CLI)
+        .args(["find-generic-password", "-s", service, "-a", account, "-g"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|_| READ_ERROR)?;
+    let stderr = zeroize::Zeroizing::new(output.stderr);
+    if output.status.code() == Some(MACOS_SECURITY_ITEM_NOT_FOUND_EXIT) {
+        return Ok(None);
     }
+    if !output.status.success() {
+        return Err(READ_ERROR.into());
+    }
+    parse_security_password_output(&stderr)
+        .map(Some)
+        .ok_or_else(|| READ_ERROR.into())
+}
+
+/// Parses the `password:` line of `security find-generic-password -g`:
+/// `password: "text"` for printable values, `password: 0xHEX  "escaped"` otherwise.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_security_password_output(stderr: &[u8]) -> Option<Vec<u8>> {
+    let value = stderr
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"password:"))?;
+    let value = value.strip_prefix(b" ").unwrap_or(value);
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(hex) = value.strip_prefix(b"0x") {
+        let hex = hex.split(|byte| *byte == b' ').next()?;
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        return hex
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect();
+    }
+    value
+        .strip_prefix(b"\"")?
+        .strip_suffix(b"\"")
+        .map(<[u8]>::to_vec)
 }
 
 #[cfg(target_os = "macos")]
@@ -39,18 +90,62 @@ pub fn read_owned_password(service: &str, account: &str) -> Result<Option<Vec<u8
 
 #[cfg(target_os = "macos")]
 pub fn write_generic_password(service: &str, account: &str, value: &[u8]) -> Result<(), String> {
-    security_framework::passwords::set_generic_password(service, account, value)
-        .map_err(|_| "The macOS Keychain could not be updated.".into())
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    const WRITE_ERROR: &str = "The macOS Keychain could not be updated.";
+    // The command goes over stdin (`security -i`) so the secret never appears
+    // in the process list. Quoted fields cannot carry quotes or line breaks.
+    if [service, account]
+        .iter()
+        .any(|field| field.contains(['"', '\\', '\n', '\r']))
+    {
+        return Err(WRITE_ERROR.into());
+    }
+    let mut command = zeroize::Zeroizing::new(format!(
+        "add-generic-password -U -a \"{account}\" -s \"{service}\" -X "
+    ));
+    for byte in value {
+        let _ = write!(command, "{byte:02x}");
+    }
+    command.push('\n');
+
+    let mut child = Command::new(MACOS_SECURITY_CLI)
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| WRITE_ERROR)?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or(WRITE_ERROR)
+        .and_then(|mut stdin| stdin.write_all(command.as_bytes()).map_err(|_| WRITE_ERROR));
+    let status = child.wait().map_err(|_| WRITE_ERROR)?;
+    written?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(WRITE_ERROR.into())
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub fn delete_generic_password(service: &str, account: &str) -> Result<(), String> {
-    use security_framework::passwords::delete_generic_password as delete_password;
+    use std::process::{Command, Stdio};
 
-    match delete_password(service, account) {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == MACOS_ITEM_NOT_FOUND => Ok(()),
-        Err(_) => Err("The macOS Keychain item could not be removed.".into()),
+    let status = Command::new(MACOS_SECURITY_CLI)
+        .args(["delete-generic-password", "-s", service, "-a", account])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| "The macOS Keychain item could not be removed.")?;
+    match status.code() {
+        Some(0 | MACOS_SECURITY_ITEM_NOT_FOUND_EXIT) => Ok(()),
+        _ => Err("The macOS Keychain item could not be removed.".into()),
     }
 }
 
@@ -399,7 +494,27 @@ pub fn decode_go_keyring_value(value: &[u8]) -> Option<String> {
 mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine};
 
-    use super::decode_go_keyring_value;
+    use super::{decode_go_keyring_value, parse_security_password_output};
+
+    #[test]
+    fn parses_security_cli_password_output() {
+        let parse = |line: &str| parse_security_password_output(line.as_bytes());
+        assert_eq!(
+            parse("keychain: \"x\"\npassword: \"{\"a\":\"b c\"}\"\n").as_deref(),
+            Some(br#"{"a":"b c"}"#.as_slice())
+        );
+        assert_eq!(
+            parse("password: 0x00FF0A41  \"\\000\\377\\012A\"\n").as_deref(),
+            Some([0x00, 0xff, 0x0a, 0x41].as_slice())
+        );
+        assert_eq!(
+            parse("password: \"00ff0a41\"\n").as_deref(),
+            Some(b"00ff0a41".as_slice())
+        );
+        assert_eq!(parse("password: \n").as_deref(), Some([].as_slice()));
+        assert!(parse("password: 0xABC  \"x\"\n").is_none());
+        assert!(parse("keychain: \"x\"\n").is_none());
+    }
 
     #[test]
     fn decodes_go_keyring_wrapped_json() {
