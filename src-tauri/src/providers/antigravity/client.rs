@@ -38,9 +38,10 @@ pub enum CloudUserAgent {
 
 impl CloudUserAgent {
     fn as_str(self) -> &'static str {
+        // ponytail: pinned client versions; bump or read installed Antigravity/agy version if Google raises the minimum version
         match self {
-            Self::Antigravity => "antigravity",
-            Self::Agy => "agy",
+            Self::Antigravity => "antigravity/hub/2.24.0",
+            Self::Agy => "antigravity/cli/2.17.0",
         }
     }
 }
@@ -248,6 +249,14 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cloud_user_agents_use_versioned_client_personas() {
+        assert!(CloudUserAgent::Antigravity
+            .as_str()
+            .starts_with("antigravity/hub/"));
+        assert!(CloudUserAgent::Agy.as_str().starts_with("antigravity/cli/"));
     }
 
     #[test]
